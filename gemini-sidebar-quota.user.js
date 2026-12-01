@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Gemini 侧边栏额度显示 (Sidebar Quota)
 // @namespace    https://github.com/MillioApaski/gemini-sidebar-quota
-// @version      2.0.0
-// @description  将 Gemini 网页版 5 小时与每周用量额度无缝融入左下角「Pro」副标题行（Pro · ● 1% / 14%），悬停查看重置时间，对话结束后自动静默刷新。
+// @version      2.1.0
+// @description  将 Gemini 网页版 5 小时与每周用量额度无缝融入左下角「Pro」副标题行（Pro · ● 1% / 14%），原生 Material 3 展开卡片，对话结束后自动静默刷新。
 // @author       MillioApaski
 // @homepageURL  https://github.com/MillioApaski/gemini-sidebar-quota
 // @supportURL   https://github.com/MillioApaski/gemini-sidebar-quota/issues
@@ -36,6 +36,7 @@
   const BATCH_RPC_ID = 'jSf9Qc';
 
   const TIER_TEXT_RE = /^(?:Google\s+AI\s+|AI\s+)?(?:Pro|Ultra|Plus|Free|Advanced|免费版?|高级版?)$/i;
+  const SVG_NS = 'http://www.w3.org/2000/svg';
 
   const state = {
     fiveHour: null, // { percent: number, resetAt: number | null }
@@ -52,9 +53,13 @@
   let shadowRoot = null;
   let popoverHost = null;
   let popoverShadow = null;
+  let globalStyleEl = null;
+  let activeFooterRow = null;
   let popoverVisible = false;
   let hidePopoverTimer = null;
   let currentAccountKey = getAccountKey();
+  const suppressedTitles = new Map();
+  const mutedOverlays = new Set();
 
   // ----------------------------- Account Helpers -----------------------------
 
@@ -310,7 +315,6 @@
     return window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
   }
 
-  // Material 3 native palette: Google Blue by default, gentle amber/red only when high
   function getAccentColor(pct, dark) {
     if (pct == null) return dark ? '#9aa0a6' : '#5f6368';
     if (pct >= 80) return dark ? '#f28b82' : '#d93025';
@@ -319,7 +323,7 @@
   }
 
   function formatResetTime(ms) {
-    if (!ms || !Number.isFinite(ms)) return '未知';
+    if (!ms || !Number.isFinite(ms)) return '重置时间未知';
     const d = new Date(ms);
     const now = new Date();
     const diffMs = ms - now.getTime();
@@ -337,10 +341,10 @@
       const totalMin = Math.ceil(diffMs / 60000);
       const h = Math.floor(totalMin / 60);
       const m = totalMin % 60;
-      const remain = h > 0 ? `${h}h${m > 0 ? m + 'm' : ''}` : `${m}m`;
-      return `${datePart}（约 ${remain} 后）`;
+      const remain = h > 0 ? `${h} 小时${m > 0 ? ' ' + m + ' 分钟' : ''}` : `${m} 分钟`;
+      return `${datePart} 重置 · 约 ${remain}后`;
     }
-    return datePart;
+    return `${datePart} 重置`;
   }
 
   function formatUpdatedAgo(ms) {
@@ -349,6 +353,87 @@
     if (sec < 30) return '刚刚更新';
     if (sec < 3600) return `${Math.floor(sec / 60)} 分钟前更新`;
     return `${Math.floor(sec / 3600)} 小时前更新`;
+  }
+
+  // -------------------- Suppress Native Account Tooltip ----------------------
+
+  function ensureGlobalSuppressionStyle() {
+    if (globalStyleEl && globalStyleEl.isConnected) return;
+    globalStyleEl = document.createElement('style');
+    globalStyleEl.id = 'gsq-tooltip-suppress-style';
+    globalStyleEl.textContent = `
+      body.gsq-popover-open .cdk-overlay-container [role="tooltip"],
+      body.gsq-popover-open .cdk-overlay-container .mdc-tooltip,
+      body.gsq-popover-open .cdk-overlay-container .mat-mdc-tooltip,
+      body.gsq-popover-open [role="tooltip"] {
+        opacity: 0 !important;
+        visibility: hidden !important;
+        pointer-events: none !important;
+      }
+      [data-gsq-muted-tooltip="1"] {
+        opacity: 0 !important;
+        visibility: hidden !important;
+        pointer-events: none !important;
+      }
+    `;
+    (document.head || document.documentElement).appendChild(globalStyleEl);
+  }
+
+  function dismissAccountTooltips() {
+    document.body.classList.add('gsq-popover-open');
+
+    // 1. Tell ancestor profile triggers the pointer has left so Angular cancels/closes MatTooltip
+    if (hostEl) {
+      let p = hostEl.parentElement;
+      let steps = 0;
+      while (p && p !== document.body && steps < 8) {
+        if (p.hasAttribute('title')) {
+          suppressedTitles.set(p, p.getAttribute('title'));
+          p.removeAttribute('title');
+        }
+        try {
+          p.dispatchEvent(new MouseEvent('mouseleave', { bubbles: false, cancelable: true }));
+          p.dispatchEvent(new PointerEvent('pointerleave', { bubbles: false, cancelable: true }));
+        } catch (_) {
+          // ignore synthetic event issues
+        }
+        p = p.parentElement;
+        steps++;
+      }
+    }
+
+    // 2. Hide any already-rendered account email tooltip overlay peeking from behind
+    const panes = document.querySelectorAll('.cdk-overlay-container .cdk-overlay-pane');
+    for (const pane of panes) {
+      if (pane.querySelector('[role="menu"], [role="dialog"], .mat-mdc-menu-panel')) continue;
+      const txt = (pane.textContent || '').trim();
+      const r = pane.getBoundingClientRect();
+      const looksLikeAccountTip =
+        (/@[a-z0-9.-]+\.[a-z]{2,}/i.test(txt) || /google\s*(账号|帳戶|account)/i.test(txt)) &&
+        r.width < 360 &&
+        r.height < 140;
+      if (looksLikeAccountTip) {
+        pane.setAttribute('data-gsq-muted-tooltip', '1');
+        mutedOverlays.add(pane);
+      }
+    }
+  }
+
+  function restoreAccountTooltips() {
+    document.body.classList.remove('gsq-popover-open');
+    for (const [node, title] of suppressedTitles.entries()) {
+      if (node && node.isConnected && title != null) {
+        node.setAttribute('title', title);
+      }
+    }
+    suppressedTitles.clear();
+
+    for (const pane of mutedOverlays) {
+      if (pane && pane.isConnected) {
+        pane.removeAttribute('data-gsq-muted-tooltip');
+      }
+    }
+    mutedOverlays.clear();
   }
 
   // ----------------------------- Sidebar Mounting ----------------------------
@@ -413,10 +498,6 @@
     return best;
   }
 
-  /**
-   * Walk up from the settings gear button to find the horizontal footer row
-   * containing both the user profile ("Name / Pro") and the gear icon.
-   */
   function findFooterRow(gearBtn) {
     let cur = gearBtn.parentElement;
     while (cur && cur !== document.body) {
@@ -430,9 +511,6 @@
     return gearBtn.parentElement;
   }
 
-  /**
-   * Extract an element's text ignoring our own Shadow DOM host element.
-   */
   function getOwnText(node) {
     let text = '';
     for (const child of node.childNodes) {
@@ -446,9 +524,6 @@
     return text.trim();
   }
 
-  /**
-   * Locate the "Pro" / "Ultra" / "Plus" / "Free" subtitle element inside the footer row.
-   */
   function findPlanSubtitleElement(footerRow, gearBtn) {
     const gearRect = gearBtn.getBoundingClientRect();
     const candidates = Array.from(footerRow.querySelectorAll('span, div, p'));
@@ -466,7 +541,6 @@
       const text = getOwnText(node);
       if (!text || !TIER_TEXT_RE.test(text)) continue;
 
-      // Prefer the deepest/innermost matching element
       let depth = 0;
       let p = node;
       while (p && p !== footerRow) {
@@ -482,10 +556,6 @@
     return best;
   }
 
-  /**
-   * Fallback for Free accounts with no tier subtitle: find the user name text element
-   * in the footer row so we can display the quota cleanly right underneath it.
-   */
   function findProfileNameElement(footerRow, gearBtn) {
     const gearRect = gearBtn.getBoundingClientRect();
     const candidates = Array.from(footerRow.querySelectorAll('span, div, p'));
@@ -502,7 +572,6 @@
 
       const text = getOwnText(node);
       if (text.length >= 2 && text.length <= 40) {
-        // Pick leaf-most text element
         const hasChildTextEl = Array.from(node.children).some(
           (ch) => ch !== hostEl && getOwnText(ch).length > 0
         );
@@ -517,6 +586,8 @@
   }
 
   function ensureHostElements() {
+    ensureGlobalSuppressionStyle();
+
     if (!hostEl) {
       hostEl = document.createElement('span');
       hostEl.id = 'gsq-sidebar-quota-host';
@@ -524,6 +595,14 @@
       hostEl.style.alignItems = 'center';
       hostEl.style.verticalAlign = 'middle';
       hostEl.style.flexShrink = '0';
+
+      // Stop hover events from bubbling up to Google's account tooltip trigger
+      for (const evtName of ['mouseover', 'pointerover', 'mousemove']) {
+        hostEl.addEventListener(evtName, (e) => {
+          e.stopPropagation();
+        });
+      }
+
       shadowRoot = hostEl.attachShadow({ mode: 'open' });
     }
 
@@ -549,20 +628,19 @@
       return;
     }
 
-    // Never let the settings gear button get squeezed
     gearBtn.style.flexShrink = '0';
 
     const sidebarEl =
       gearBtn.closest('bard-sidenav, side-navigation-content') || gearBtn.parentElement;
     const sidebarWidth = sidebarEl.getBoundingClientRect().width;
 
-    // Hide cleanly when sidebar is collapsed to icon rail
     if (sidebarWidth < 160) {
       if (hostEl.isConnected) hostEl.style.display = 'none';
       return;
     }
 
     const footerRow = findFooterRow(gearBtn);
+    activeFooterRow = footerRow;
     const planEl = footerRow ? findPlanSubtitleElement(footerRow, gearBtn) : null;
 
     if (planEl) {
@@ -570,7 +648,6 @@
       hostEl.style.display = 'inline-flex';
       hostEl.style.marginLeft = '4px';
 
-      // Keep "Pro" and our inline indicator strictly on the same baseline
       const computed = getComputedStyle(planEl);
       if (computed.display !== 'inline-flex' && computed.display !== 'flex') {
         planEl.style.display = 'inline-flex';
@@ -585,7 +662,6 @@
       return;
     }
 
-    // Fallback when no tier subtitle ("Pro" / "Ultra") exists
     const nameEl = footerRow ? findProfileNameElement(footerRow, gearBtn) : null;
     if (nameEl && nameEl.parentElement) {
       state.mountMode = 'subtitle-row';
@@ -599,6 +675,52 @@
     }
 
     if (hostEl.isConnected) hostEl.style.display = 'none';
+  }
+
+  // ----------------------------- SVG Helpers (Trusted-Types Safe) ------------
+
+  function createSvgIcon(paths, size = 16) {
+    const svg = document.createElementNS(SVG_NS, 'svg');
+    svg.setAttribute('width', String(size));
+    svg.setAttribute('height', String(size));
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('fill', 'none');
+    svg.setAttribute('stroke', 'currentColor');
+    svg.setAttribute('stroke-width', '1.8');
+    svg.setAttribute('stroke-linecap', 'round');
+    svg.setAttribute('stroke-linejoin', 'round');
+    for (const d of paths) {
+      const path = document.createElementNS(SVG_NS, 'path');
+      path.setAttribute('d', d);
+      svg.appendChild(path);
+    }
+    return svg;
+  }
+
+  function createRefreshIcon() {
+    return createSvgIcon([
+      'M21 12a9 9 0 1 1-2.64-6.36',
+      'M21 3v6h-6',
+    ], 15);
+  }
+
+  function createExternalIcon() {
+    return createSvgIcon([
+      'M7 17L17 7',
+      'M9 7h8v8',
+    ], 15);
+  }
+
+  function createClockIcon() {
+    const svg = createSvgIcon([
+      'M12 7v5l3 2',
+    ], 15);
+    const circle = document.createElementNS(SVG_NS, 'circle');
+    circle.setAttribute('cx', '12');
+    circle.setAttribute('cy', '12');
+    circle.setAttribute('r', '9');
+    svg.appendChild(circle);
+    return svg;
   }
 
   // ----------------------------- Rendering (Trusted-Types Safe) --------------
@@ -722,6 +844,7 @@
 
     chip.addEventListener('mouseenter', () => {
       cancelHidePopover();
+      dismissAccountTooltips();
       showPopover();
     });
 
@@ -747,8 +870,9 @@
     cancelHidePopover();
     hidePopoverTimer = setTimeout(() => {
       popoverVisible = false;
+      restoreAccountTooltips();
       renderPopover();
-    }, 220);
+    }, 200);
   }
 
   function showPopover() {
@@ -763,162 +887,245 @@
     if (!popoverVisible || !isElementVisible(hostEl)) return;
 
     const dark = isDarkTheme();
-    const rect = hostEl.getBoundingClientRect();
+    const anchorRect =
+      activeFooterRow && isElementVisible(activeFooterRow)
+        ? activeFooterRow.getBoundingClientRect()
+        : hostEl.getBoundingClientRect();
 
     const style = document.createElement('style');
     style.textContent = `
-      .card {
+      .panel {
         position: fixed;
-        width: 244px;
-        padding: 12px 14px;
-        border-radius: 14px;
-        background: ${dark ? '#282a2c' : '#ffffff'};
+        width: 256px;
+        padding: 12px 0 8px;
+        border-radius: 16px;
+        background: ${dark ? '#1e1f20' : '#f8fafd'};
         color: ${dark ? '#e3e3e3' : '#1f1f1f'};
-        border: 1px solid ${dark ? 'rgba(255,255,255,0.10)' : 'rgba(0,0,0,0.10)'};
-        box-shadow: 0 8px 28px rgba(0, 0, 0, ${dark ? '0.48' : '0.14'});
+        border: 1px solid ${dark ? 'rgba(255, 255, 255, 0.06)' : 'rgba(0, 0, 0, 0.07)'};
+        box-shadow: ${
+          dark
+            ? '0 6px 28px rgba(0, 0, 0, 0.58), 0 1px 4px rgba(0, 0, 0, 0.36)'
+            : '0 6px 24px rgba(0, 0, 0, 0.14), 0 1px 3px rgba(0, 0, 0, 0.08)'
+        };
         font-family: "Google Sans", "PingFang SC", "Microsoft YaHei", Roboto, sans-serif;
-        font-size: 12px;
+        font-size: 13px;
         pointer-events: auto;
         box-sizing: border-box;
+        animation: gsqFadeIn 0.14s cubic-bezier(0.2, 0, 0, 1);
+      }
+      @keyframes gsqFadeIn {
+        from { opacity: 0; transform: translateY(4px); }
+        to { opacity: 1; transform: translateY(0); }
       }
       .hdr {
         display: flex;
         align-items: center;
         justify-content: space-between;
-        margin-bottom: 10px;
+        padding: 2px 12px 8px 16px;
       }
-      .title {
-        font-size: 13px;
+      .hdr-title {
+        font-size: 12px;
         font-weight: 500;
+        color: ${dark ? '#8e918f' : '#5f6368'};
+        letter-spacing: 0.01em;
       }
-      .actions {
+      .hdr-actions {
         display: flex;
-        gap: 6px;
+        align-items: center;
+        gap: 2px;
       }
-      .btn {
+      .icon-btn {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        width: 28px;
+        height: 28px;
         border: none;
-        background: ${dark ? 'rgba(255,255,255,0.08)' : 'rgba(0,0,0,0.06)'};
+        border-radius: 50%;
+        background: transparent;
         color: ${dark ? '#c4c7c5' : '#444746'};
-        border-radius: 6px;
-        padding: 3px 7px;
-        font-size: 11px;
         cursor: pointer;
         text-decoration: none;
-        font-family: inherit;
+        transition: background-color 0.15s ease, color 0.15s ease;
       }
-      .btn:hover {
-        background: ${dark ? 'rgba(255,255,255,0.15)' : 'rgba(0,0,0,0.11)'};
+      .icon-btn:hover {
+        background: ${dark ? 'rgba(255, 255, 255, 0.08)' : 'rgba(0, 0, 0, 0.06)'};
         color: ${dark ? '#e3e3e3' : '#1f1f1f'};
       }
-      .metric {
-        margin-bottom: 10px;
+      .icon-btn.spinning svg {
+        animation: gsqSpin 0.8s linear infinite;
+      }
+      @keyframes gsqSpin {
+        to { transform: rotate(360deg); }
+      }
+      .metrics {
+        padding: 2px 16px 6px;
+        display: flex;
+        flex-direction: column;
+        gap: 14px;
       }
       .metric-top {
         display: flex;
+        align-items: baseline;
         justify-content: space-between;
-        margin-bottom: 5px;
+        margin-bottom: 7px;
+      }
+      .metric-name {
+        font-size: 13px;
+        font-weight: 400;
+        color: ${dark ? '#e3e3e3' : '#1f1f1f'};
+      }
+      .metric-val {
+        font-size: 12px;
         font-weight: 500;
+        font-variant-numeric: tabular-nums;
       }
-      .bar {
+      .track {
         height: 4px;
-        border-radius: 99px;
-        background: ${dark ? 'rgba(255,255,255,0.12)' : 'rgba(0,0,0,0.10)'};
+        border-radius: 999px;
+        background: ${dark ? 'rgba(255, 255, 255, 0.10)' : 'rgba(0, 0, 0, 0.09)'};
         overflow: hidden;
-        margin-bottom: 4px;
+        margin-bottom: 6px;
       }
-      .bar-fill {
+      .fill {
         height: 100%;
-        border-radius: 99px;
-        transition: width 0.3s ease;
+        border-radius: 999px;
+        transition: width 0.3s cubic-bezier(0.2, 0, 0, 1);
       }
-      .sub {
-        font-size: 11px;
-        color: ${dark ? '#9aa0a6' : '#5f6368'};
+      .reset-txt {
+        font-size: 11.5px;
+        color: ${dark ? '#8e918f' : '#5f6368'};
       }
-      .ftr {
+      .divider {
+        height: 1px;
+        margin: 8px 0 4px;
+        background: ${dark ? 'rgba(255, 255, 255, 0.07)' : 'rgba(0, 0, 0, 0.07)'};
+      }
+      .menu-link {
         display: flex;
-        justify-content: space-between;
         align-items: center;
-        padding-top: 7px;
-        border-top: 1px solid ${dark ? 'rgba(255,255,255,0.08)' : 'rgba(0,0,0,0.08)'};
+        justify-content: space-between;
+        padding: 8px 16px;
+        color: ${dark ? '#e3e3e3' : '#1f1f1f'};
+        text-decoration: none;
+        font-size: 13px;
+        cursor: pointer;
+        transition: background-color 0.14s ease;
+      }
+      .menu-link:hover {
+        background: ${dark ? 'rgba(255, 255, 255, 0.06)' : 'rgba(0, 0, 0, 0.05)'};
+      }
+      .menu-link-left {
+        display: inline-flex;
+        align-items: center;
+        gap: 10px;
+      }
+      .menu-link-icon {
+        color: ${dark ? '#c4c7c5' : '#444746'};
+        display: inline-flex;
+      }
+      .menu-link-sub {
         font-size: 11px;
-        color: ${dark ? '#9aa0a6' : '#5f6368'};
+        color: ${dark ? '#8e918f' : '#5f6368'};
       }
       .err {
+        padding: 0 16px 8px;
+        font-size: 12px;
         color: ${dark ? '#f28b82' : '#d93025'};
-        margin-bottom: 8px;
       }
     `;
     popoverShadow.appendChild(style);
 
-    const card = el('div', 'card');
-    const left = Math.max(12, Math.min(window.innerWidth - 256, rect.left - 24));
-    const bottom = Math.max(12, window.innerHeight - rect.top + 10);
-    card.style.left = `${left}px`;
-    card.style.bottom = `${bottom}px`;
+    const panel = el('div', 'panel');
+    const left = Math.max(12, Math.min(window.innerWidth - 268, anchorRect.left));
+    const bottom = Math.max(12, window.innerHeight - anchorRect.top + 8);
+    panel.style.left = `${left}px`;
+    panel.style.bottom = `${bottom}px`;
 
-    card.addEventListener('mouseenter', cancelHidePopover);
-    card.addEventListener('mouseleave', scheduleHidePopover);
+    panel.addEventListener('mouseenter', () => {
+      cancelHidePopover();
+      dismissAccountTooltips();
+    });
+    panel.addEventListener('mouseleave', scheduleHidePopover);
 
+    // Header (native Material 3 menu section style)
     const hdr = el('div', 'hdr');
-    hdr.appendChild(el('span', 'title', '用量限额'));
-    const actions = el('div', 'actions');
+    hdr.appendChild(el('span', 'hdr-title', '用量限额'));
 
-    const refreshBtn = el('button', 'btn', state.loading ? '刷新中…' : '↻ 刷新');
+    const actions = el('div', 'hdr-actions');
+    const refreshBtn = el('button', state.loading ? 'icon-btn spinning' : 'icon-btn');
+    refreshBtn.type = 'button';
+    refreshBtn.setAttribute('aria-label', '立即刷新');
+    refreshBtn.appendChild(createRefreshIcon());
     refreshBtn.addEventListener('click', (e) => {
       e.preventDefault();
       e.stopPropagation();
       refreshQuota(true);
     });
 
-    const openLink = el('a', 'btn', '详情 ↗');
-    openLink.href = `${location.origin}${getAccountPrefix()}/usage`;
-    openLink.target = '_blank';
-    openLink.rel = 'noopener noreferrer';
+    const extLink = el('a', 'icon-btn');
+    extLink.href = `${location.origin}${getAccountPrefix()}/usage`;
+    extLink.target = '_blank';
+    extLink.rel = 'noopener noreferrer';
+    extLink.setAttribute('aria-label', '打开完整用量页');
+    extLink.appendChild(createExternalIcon());
 
-    actions.append(refreshBtn, openLink);
+    actions.append(refreshBtn, extLink);
     hdr.appendChild(actions);
-    card.appendChild(hdr);
+    panel.appendChild(hdr);
 
     if (state.error) {
-      card.appendChild(el('div', 'err', `提示：${state.error}`));
+      panel.appendChild(el('div', 'err', `获取失败：${state.error}`));
     }
 
-    const addDetail = (name, metric) => {
+    // Metrics
+    const metricsWrap = el('div', 'metrics');
+    const addMetric = (name, metric) => {
       if (!metric) return;
-      const box = el('div', 'metric');
+      const box = el('div');
       const top = el('div', 'metric-top');
-      top.appendChild(el('span', '', name));
+      top.appendChild(el('span', 'metric-name', name));
+
       const color = getAccentColor(metric.percent, dark);
-      const val = el('span', '', `已用 ${metric.percent}%`);
-      val.style.color = color;
-      val.style.fontVariantNumeric = 'tabular-nums';
+      const val = el('span', 'metric-val', `已用 ${metric.percent}%`);
+      val.style.color = metric.percent >= 55 ? color : dark ? '#c4c7c5' : '#444746';
       top.appendChild(val);
 
-      const bar = el('div', 'bar');
-      const fill = el('div', 'bar-fill');
-      fill.style.width = `${Math.max(metric.percent, metric.percent > 0 ? 2 : 0)}%`;
+      const track = el('div', 'track');
+      const fill = el('div', 'fill');
+      fill.style.width = `${metric.percent > 0 ? Math.max(metric.percent, 2) : 0}%`;
       fill.style.backgroundColor = color;
-      bar.appendChild(fill);
+      track.appendChild(fill);
 
-      const sub = el('div', 'sub', `重置：${formatResetTime(metric.resetAt)}`);
-      box.append(top, bar, sub);
-      card.appendChild(box);
+      box.append(top, track, el('div', 'reset-txt', formatResetTime(metric.resetAt)));
+      metricsWrap.appendChild(box);
     };
 
-    addDetail('5 小时窗口', state.fiveHour);
-    addDetail('每周总额度', state.weekly);
+    addMetric('5 小时窗口', state.fiveHour);
+    addMetric('每周限额', state.weekly);
 
     if (!state.fiveHour && !state.weekly && !state.error) {
-      card.appendChild(el('div', 'sub', '暂无数据，可点击上方刷新或打开详情页。'));
+      metricsWrap.appendChild(el('div', 'reset-txt', '暂无数据，请点击右上角刷新。'));
     }
+    panel.appendChild(metricsWrap);
 
-    const ftr = el('div', 'ftr');
-    ftr.appendChild(el('span', '', formatUpdatedAgo(state.updatedAt)));
-    ftr.appendChild(el('span', '', '点击额度可刷新'));
-    card.appendChild(ftr);
+    // Native-style menu action row at bottom
+    panel.appendChild(el('div', 'divider'));
 
-    popoverShadow.appendChild(card);
+    const usageRow = el('a', 'menu-link');
+    usageRow.href = `${location.origin}${getAccountPrefix()}/usage`;
+    usageRow.target = '_blank';
+    usageRow.rel = 'noopener noreferrer';
+
+    const leftPart = el('span', 'menu-link-left');
+    const iconSpan = el('span', 'menu-link-icon');
+    iconSpan.appendChild(createClockIcon());
+    leftPart.append(iconSpan, el('span', '', '查看用量详情'));
+
+    usageRow.append(leftPart, el('span', 'menu-link-sub', formatUpdatedAgo(state.updatedAt)));
+    panel.appendChild(usageRow);
+
+    popoverShadow.appendChild(panel);
   }
 
   // ----------------------- Auto-Refresh After Replies ------------------------
@@ -967,6 +1174,10 @@
           mountThrottle = null;
           mountWidget();
         }, 300);
+      }
+
+      if (popoverVisible) {
+        dismissAccountTooltips();
       }
 
       if (!genCheckThrottle) {
