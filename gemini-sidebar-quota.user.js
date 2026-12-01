@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Gemini 侧边栏额度显示 (Sidebar Quota)
 // @namespace    https://github.com/MillioApaski/gemini-sidebar-quota
-// @version      2.1.0
+// @version      2.1.1
 // @description  将 Gemini 网页版 5 小时与每周用量额度无缝融入左下角「Pro」副标题行（Pro · ● 1% / 14%），原生 Material 3 展开卡片，对话结束后自动静默刷新。
 // @author       MillioApaski
 // @homepageURL  https://github.com/MillioApaski/gemini-sidebar-quota
@@ -57,6 +57,7 @@
   let activeFooterRow = null;
   let popoverVisible = false;
   let hidePopoverTimer = null;
+  let tooltipMuteTimer = null;
   let currentAccountKey = getAccountKey();
   const suppressedTitles = new Map();
   const mutedOverlays = new Set();
@@ -379,39 +380,20 @@
     (document.head || document.documentElement).appendChild(globalStyleEl);
   }
 
-  function dismissAccountTooltips() {
-    document.body.classList.add('gsq-popover-open');
-
-    // 1. Tell ancestor profile triggers the pointer has left so Angular cancels/closes MatTooltip
-    if (hostEl) {
-      let p = hostEl.parentElement;
-      let steps = 0;
-      while (p && p !== document.body && steps < 8) {
-        if (p.hasAttribute('title')) {
-          suppressedTitles.set(p, p.getAttribute('title'));
-          p.removeAttribute('title');
-        }
-        try {
-          p.dispatchEvent(new MouseEvent('mouseleave', { bubbles: false, cancelable: true }));
-          p.dispatchEvent(new PointerEvent('pointerleave', { bubbles: false, cancelable: true }));
-        } catch (_) {
-          // ignore synthetic event issues
-        }
-        p = p.parentElement;
-        steps++;
-      }
-    }
-
-    // 2. Hide any already-rendered account email tooltip overlay peeking from behind
+  function muteVisibleAccountTooltips() {
+    if (!popoverVisible) return;
     const panes = document.querySelectorAll('.cdk-overlay-container .cdk-overlay-pane');
     for (const pane of panes) {
+      if (pane.hasAttribute('data-gsq-muted-tooltip')) continue;
       if (pane.querySelector('[role="menu"], [role="dialog"], .mat-mdc-menu-panel')) continue;
       const txt = (pane.textContent || '').trim();
       const r = pane.getBoundingClientRect();
       const looksLikeAccountTip =
         (/@[a-z0-9.-]+\.[a-z]{2,}/i.test(txt) || /google\s*(账号|帳戶|account)/i.test(txt)) &&
-        r.width < 360 &&
-        r.height < 140;
+        r.width > 0 &&
+        r.width < 380 &&
+        r.height > 0 &&
+        r.height < 160;
       if (looksLikeAccountTip) {
         pane.setAttribute('data-gsq-muted-tooltip', '1');
         mutedOverlays.add(pane);
@@ -419,7 +401,40 @@
     }
   }
 
+  function dismissAccountTooltips() {
+    if (!document.body.classList.contains('gsq-popover-open')) {
+      document.body.classList.add('gsq-popover-open');
+    }
+
+    // Temporarily strip native HTML title attributes on ancestors while hovered
+    if (hostEl && suppressedTitles.size === 0) {
+      let p = hostEl.parentElement;
+      let steps = 0;
+      while (p && p !== document.body && steps < 8) {
+        if (p.hasAttribute('title')) {
+          suppressedTitles.set(p, p.getAttribute('title'));
+          p.removeAttribute('title');
+        }
+        p = p.parentElement;
+        steps++;
+      }
+    }
+
+    muteVisibleAccountTooltips();
+
+    // Catch delayed Angular MatTooltip / OneBar hovercard once after hover delay
+    if (tooltipMuteTimer) clearTimeout(tooltipMuteTimer);
+    tooltipMuteTimer = setTimeout(() => {
+      tooltipMuteTimer = null;
+      muteVisibleAccountTooltips();
+    }, 300);
+  }
+
   function restoreAccountTooltips() {
+    if (tooltipMuteTimer) {
+      clearTimeout(tooltipMuteTimer);
+      tooltipMuteTimer = null;
+    }
     document.body.classList.remove('gsq-popover-open');
     for (const [node, title] of suppressedTitles.entries()) {
       if (node && node.isConnected && title != null) {
@@ -644,6 +659,8 @@
     const planEl = footerRow ? findPlanSubtitleElement(footerRow, gearBtn) : null;
 
     if (planEl) {
+      const modeChanged = state.mountMode !== 'inline-plan';
+      const needsMount = hostEl.parentElement !== planEl;
       state.mountMode = 'inline-plan';
       hostEl.style.display = 'inline-flex';
       hostEl.style.marginLeft = '4px';
@@ -655,22 +672,29 @@
       }
       planEl.style.whiteSpace = 'nowrap';
 
-      if (hostEl.parentElement !== planEl) {
+      if (needsMount) {
         planEl.appendChild(hostEl);
       }
-      renderUI();
+      if (needsMount || modeChanged || !shadowRoot.firstChild) {
+        renderUI();
+      }
       return;
     }
 
     const nameEl = footerRow ? findProfileNameElement(footerRow, gearBtn) : null;
     if (nameEl && nameEl.parentElement) {
+      const modeChanged = state.mountMode !== 'subtitle-row';
+      const needsMount =
+        hostEl.parentElement !== nameEl.parentElement || hostEl.previousSibling !== nameEl;
       state.mountMode = 'subtitle-row';
       hostEl.style.display = 'inline-flex';
       hostEl.style.marginLeft = '0';
-      if (hostEl.parentElement !== nameEl.parentElement || hostEl.previousSibling !== nameEl) {
+      if (needsMount) {
         nameEl.parentElement.insertBefore(hostEl, nameEl.nextSibling);
       }
-      renderUI();
+      if (needsMount || modeChanged || !shadowRoot.firstChild) {
+        renderUI();
+      }
       return;
     }
 
@@ -1042,10 +1066,7 @@
     panel.style.left = `${left}px`;
     panel.style.bottom = `${bottom}px`;
 
-    panel.addEventListener('mouseenter', () => {
-      cancelHidePopover();
-      dismissAccountTooltips();
-    });
+    panel.addEventListener('mouseenter', cancelHidePopover);
     panel.addEventListener('mouseleave', scheduleHidePopover);
 
     // Header (native Material 3 menu section style)
@@ -1176,10 +1197,6 @@
         }, 300);
       }
 
-      if (popoverVisible) {
-        dismissAccountTooltips();
-      }
-
       if (!genCheckThrottle) {
         genCheckThrottle = setTimeout(() => {
           genCheckThrottle = null;
@@ -1198,7 +1215,7 @@
       childList: true,
       subtree: true,
       attributes: true,
-      attributeFilter: ['aria-label', 'class', 'style'],
+      attributeFilter: ['aria-label'],
     });
   }
 
