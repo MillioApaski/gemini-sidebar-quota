@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Gemini 侧边栏额度显示 (Sidebar Quota)
 // @namespace    https://github.com/MillioApaski/gemini-sidebar-quota
-// @version      2.1.1
+// @version      2.1.2
 // @description  将 Gemini 网页版 5 小时与每周用量额度无缝融入左下角「Pro」副标题行（Pro · ● 1% / 14%），原生 Material 3 展开卡片，对话结束后自动静默刷新。
 // @author       MillioApaski
 // @homepageURL  https://github.com/MillioApaski/gemini-sidebar-quota
@@ -57,7 +57,7 @@
   let activeFooterRow = null;
   let popoverVisible = false;
   let hidePopoverTimer = null;
-  let tooltipMuteTimer = null;
+  let tooltipMuteTimers = [];
   let currentAccountKey = getAccountKey();
   const suppressedTitles = new Map();
   const mutedOverlays = new Set();
@@ -351,7 +351,7 @@
   function formatUpdatedAgo(ms) {
     if (!ms) return '尚未更新';
     const sec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
-    if (sec < 30) return '刚刚更新';
+    if (sec < 60) return '刚刚更新';
     if (sec < 3600) return `${Math.floor(sec / 60)} 分钟前更新`;
     return `${Math.floor(sec / 3600)} 小时前更新`;
   }
@@ -380,25 +380,85 @@
     (document.head || document.documentElement).appendChild(globalStyleEl);
   }
 
+  const ACCOUNT_TIP_RE = /@[a-z0-9.-]+\.[a-z]{2,}|google\s*one|google\s*(账号|帳戶|account)/i;
+
+  function findFloatingAccountTooltipBox(startNode) {
+    let cur = startNode;
+    let steps = 0;
+    while (cur && cur !== document.body && cur !== document.documentElement && steps < 8) {
+      if (cur === popoverHost || cur === hostEl || (hostEl && cur.contains(hostEl))) {
+        return null;
+      }
+      if (
+        cur.matches &&
+        (cur.matches('[role="menu"], [role="dialog"], .mat-mdc-menu-panel, .mat-mdc-dialog-container') ||
+          cur.querySelector('[role="menu"], [role="dialog"], .mat-mdc-menu-panel, .mat-mdc-dialog-container'))
+      ) {
+        return null;
+      }
+      const r = cur.getBoundingClientRect();
+      if (r.width > 60 && r.width < 460 && r.height > 20 && r.height < 220) {
+        const st = getComputedStyle(cur);
+        if (
+          (st.position === 'fixed' || st.position === 'absolute') &&
+          st.display !== 'none' &&
+          st.visibility !== 'hidden' &&
+          ACCOUNT_TIP_RE.test(cur.textContent || '')
+        ) {
+          return cur;
+        }
+      }
+      cur = cur.parentElement;
+      steps++;
+    }
+    return null;
+  }
+
+  function tryMuteCandidate(node) {
+    if (!node || node === popoverHost || node === hostEl) return;
+    if (hostEl && node.contains && node.contains(hostEl)) return;
+    const box = findFloatingAccountTooltipBox(node);
+    if (box && !box.hasAttribute('data-gsq-muted-tooltip')) {
+      box.setAttribute('data-gsq-muted-tooltip', '1');
+      mutedOverlays.add(box);
+    }
+  }
+
   function muteVisibleAccountTooltips() {
     if (!popoverVisible) return;
-    const panes = document.querySelectorAll('.cdk-overlay-container .cdk-overlay-pane');
-    for (const pane of panes) {
-      if (pane.hasAttribute('data-gsq-muted-tooltip')) continue;
-      if (pane.querySelector('[role="menu"], [role="dialog"], .mat-mdc-menu-panel')) continue;
-      const txt = (pane.textContent || '').trim();
-      const r = pane.getBoundingClientRect();
-      const looksLikeAccountTip =
-        (/@[a-z0-9.-]+\.[a-z]{2,}/i.test(txt) || /google\s*(账号|帳戶|account)/i.test(txt)) &&
-        r.width > 0 &&
-        r.width < 380 &&
-        r.height > 0 &&
-        r.height < 160;
-      if (looksLikeAccountTip) {
-        pane.setAttribute('data-gsq-muted-tooltip', '1');
-        mutedOverlays.add(pane);
+
+    // 1. Targeted selector scan (Angular CDK overlays, OneBar gb_* tooltips, generic tooltips)
+    const candidates = document.querySelectorAll(
+      '.cdk-overlay-container .cdk-overlay-pane, [role="tooltip"], .mdc-tooltip, .mat-mdc-tooltip, [class*="tooltip" i], [class*="gb_"]'
+    );
+    for (const el of candidates) {
+      tryMuteCandidate(el);
+    }
+
+    // 2. Hit-test points around the bottom-left footer where Google's account tooltip floats
+    if (activeFooterRow && isElementVisible(activeFooterRow)) {
+      const fr = activeFooterRow.getBoundingClientRect();
+      const probePoints = [
+        [fr.left + 120, fr.top - 12],
+        [fr.left + 200, fr.top - 12],
+        [fr.right + 20, fr.top - 12],
+        [fr.right + 60, fr.top - 24],
+        [fr.right + 20, fr.top + 8],
+        [fr.left + 180, fr.top - 48],
+      ];
+      for (const [px, py] of probePoints) {
+        if (px < 0 || py < 0 || px >= window.innerWidth || py >= window.innerHeight) continue;
+        const hits = document.elementsFromPoint(px, py);
+        for (const hit of hits) {
+          tryMuteCandidate(hit);
+        }
       }
     }
+  }
+
+  function clearTooltipMuteTimers() {
+    for (const t of tooltipMuteTimers) clearTimeout(t);
+    tooltipMuteTimers = [];
   }
 
   function dismissAccountTooltips() {
@@ -422,19 +482,15 @@
 
     muteVisibleAccountTooltips();
 
-    // Catch delayed Angular MatTooltip / OneBar hovercard once after hover delay
-    if (tooltipMuteTimer) clearTimeout(tooltipMuteTimer);
-    tooltipMuteTimer = setTimeout(() => {
-      tooltipMuteTimer = null;
-      muteVisibleAccountTooltips();
-    }, 300);
+    // Catch delayed Angular/OneBar tooltips after hover delay (one-shot timers only)
+    clearTooltipMuteTimers();
+    for (const delay of [120, 350, 700]) {
+      tooltipMuteTimers.push(setTimeout(muteVisibleAccountTooltips, delay));
+    }
   }
 
   function restoreAccountTooltips() {
-    if (tooltipMuteTimer) {
-      clearTimeout(tooltipMuteTimer);
-      tooltipMuteTimer = null;
-    }
+    clearTooltipMuteTimers();
     document.body.classList.remove('gsq-popover-open');
     for (const [node, title] of suppressedTitles.entries()) {
       if (node && node.isConnected && title != null) {
@@ -868,8 +924,8 @@
 
     chip.addEventListener('mouseenter', () => {
       cancelHidePopover();
-      dismissAccountTooltips();
       showPopover();
+      dismissAccountTooltips();
     });
 
     chip.addEventListener('mouseleave', () => {
