@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Gemini 侧边栏额度显示 (Sidebar Quota)
 // @namespace    https://github.com/MillioApaski/gemini-sidebar-quota
-// @version      2.1.2
+// @version      2.1.3
 // @description  将 Gemini 网页版 5 小时与每周用量额度无缝融入左下角「Pro」副标题行（Pro · ● 1% / 14%），原生 Material 3 展开卡片，对话结束后自动静默刷新。
 // @author       MillioApaski
 // @homepageURL  https://github.com/MillioApaski/gemini-sidebar-quota
@@ -719,7 +719,7 @@
       const needsMount = hostEl.parentElement !== planEl;
       state.mountMode = 'inline-plan';
       hostEl.style.display = 'inline-flex';
-      hostEl.style.marginLeft = '4px';
+      hostEl.style.marginLeft = '5px';
 
       const computed = getComputedStyle(planEl);
       if (computed.display !== 'inline-flex' && computed.display !== 'flex') {
@@ -821,31 +821,45 @@
     const style = document.createElement('style');
     style.textContent = `
       :host {
+        display: inline-flex;
+        align-items: center;
         font-family: "Google Sans", "PingFang SC", "Microsoft YaHei", Roboto, sans-serif;
         -webkit-font-smoothing: antialiased;
         user-select: none;
-        line-height: 1.2;
+        line-height: 1;
+      }
+      .wrap {
+        display: inline-flex;
+        align-items: center;
+        gap: 1px;
+      }
+      .sep {
+        font-size: 12px;
+        line-height: 1;
+        color: ${dark ? '#9aa0a6' : '#5f6368'};
+        opacity: 0.45;
       }
       .chip {
         display: inline-flex;
         align-items: center;
+        justify-content: center;
         gap: 5px;
-        padding: 1px 5px;
-        margin: -1px 0 -1px -2px;
-        border-radius: 6px;
+        height: 20px;
+        padding: 0 7px;
+        margin: -2px 0;
+        border-radius: 999px;
         font-size: 12px;
         font-weight: 400;
+        line-height: 1;
         color: ${dark ? '#9aa0a6' : '#5f6368'};
         cursor: pointer;
         transition: background-color 0.15s ease, color 0.15s ease;
         white-space: nowrap;
+        box-sizing: border-box;
       }
       .chip:hover {
-        background: ${dark ? 'rgba(255, 255, 255, 0.08)' : 'rgba(0, 0, 0, 0.06)'};
+        background: ${dark ? 'rgba(255, 255, 255, 0.09)' : 'rgba(0, 0, 0, 0.06)'};
         color: ${dark ? '#e3e3e3' : '#1f1f1f'};
-      }
-      .sep {
-        opacity: 0.45;
       }
       .dot {
         width: 6px;
@@ -858,6 +872,8 @@
         animation: gsqPulse 1s ease-in-out infinite;
       }
       .nums {
+        display: inline-block;
+        line-height: 1;
         font-variant-numeric: tabular-nums;
         letter-spacing: -0.01em;
       }
@@ -868,14 +884,16 @@
     `;
     shadowRoot.appendChild(style);
 
+    const wrap = el('span', 'wrap');
+
+    if (state.mountMode === 'inline-plan') {
+      wrap.appendChild(el('span', 'sep', '·'));
+    }
+
     const chip = el('span', 'chip');
     chip.setAttribute('role', 'button');
     chip.setAttribute('tabindex', '0');
     chip.setAttribute('aria-label', 'Gemini 用量额度（点击刷新）');
-
-    if (state.mountMode === 'inline-plan') {
-      chip.appendChild(el('span', 'sep', '·'));
-    }
 
     const hasData = state.fiveHour || state.weekly;
 
@@ -932,7 +950,8 @@
       scheduleHidePopover();
     });
 
-    shadowRoot.appendChild(chip);
+    wrap.appendChild(chip);
+    shadowRoot.appendChild(wrap);
 
     if (popoverVisible) {
       renderPopover();
